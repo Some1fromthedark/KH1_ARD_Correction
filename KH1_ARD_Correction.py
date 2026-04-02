@@ -4,23 +4,13 @@ import struct
 
 from pathlib import Path
 
-def required_length(nmin, nmax):
-    class RequiredLength(argparse.Action):
-        def __call__(self, parser, args, values, option_string=None):
-            if not nmin <= len(values) <= nmax:
-                msg = f'argument "{self.dest}" requires between {nmin} and {nmax} arguments'
-                raise argparse.ArgumentTypeError(msg)
-            setattr(args, self.dest, values)
-    return RequiredLength
-
 def main():
     prog = "KH1 ARD Correction"
-    version = "1.0"
+    version = "1.1"
     author = "Some1fromthedark"
     parser = argparse.ArgumentParser()
     parser.add_argument("ard_file", help="Path to the ARD File to correct.")
     parser.add_argument("modified_files_directory", help="Path to the directory with the modified files.")
-    parser.add_argument("-p", "--party", type=int, nargs="*", action=required_length(1, 3), default=[0, 1, 2], help="The party IDs (1 to 3 allowed). If the flag is absent, the value is [0, 1, 2] by default.")
     parser.add_argument("-o", "--output", default=None, help="Path to the output file. If flag is absent, no output file is created.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enables logging additional information to the console.")
     
@@ -28,7 +18,6 @@ def main():
     
     ard_file = args.ard_file
     modified_dir = args.modified_files_directory
-    party = args.party
     output_path = args.output
     verbose = args.verbose
     
@@ -115,12 +104,6 @@ def main():
             entity_count, = struct.unpack("<I", ard_content[read_offset:read_offset + 4])
             read_offset += 4
             
-            if len(party) < 3:
-                party += [0xFF] * (3 - len(party))
-            
-            if verbose:
-                print(f"  PARTY CHARACTER IDs: {party}")
-            
             if verbose:
                 print(f"  Entity Count: {entity_count}")
             
@@ -177,20 +160,16 @@ def main():
                 if entity_type == 0:
                     if (files_block_start_index + files_block_count) > stored_type_0_start_index:
                         stored_type_0_start_index = files_block_start_index + files_block_count
-                elif entity_type == 1:
-                    if stored_type_1_start_index == -1:
-                        stored_type_1_start_index = files_block_start_index
-                    
-                    files_block_start_index = stored_type_1_start_index
-                    stored_type_1_start_index += files_block_count
                     
                 buffer_ptr = files_block_start_index * 0x40000 + 0xFE0000
                 buffer_size = files_block_count * 0x40000
                 if entity_type == 0 or entity_type == 1 or entity_type == 4:
+                    entity_info = {"entity_offset": entity_offset, "entity_type": entity_type, "size": buffer_size, "files": [model_file, moveset_file]}
                     if buffer_ptr in memory_map:
-                        raise Exception(f"ERROR: Memory Collision occurred at 0x{buffer_ptr:08x}")
-                    memory_map[buffer_ptr] = {"entity_offset": entity_offset, "entity_type": entity_type, "size": buffer_size, "files": [model_file, moveset_file]}
-                
+                        memory_map[buffer_ptr].append(entity_info)
+                    else:
+                        memory_map[buffer_ptr] = [entity_info]
+            
                 if verbose:
                     print(f"    ENTITY {j:02d}: {entity_name}")
                     print(f"      Entity Type:                  {entity_type}")
@@ -205,39 +184,42 @@ def main():
             
             sorted_memory_addresses = sorted(list(memory_map.keys()))
             for j, entity_buffer_ptr in enumerate(sorted_memory_addresses):
-                entity_info = memory_map[entity_buffer_ptr]
+                entities_info = memory_map[entity_buffer_ptr]
                 collision = False
                 tmp_buffer_ptr = entity_buffer_ptr
                 for prev_buffer_ptr in sorted_memory_addresses[:j]:
-                    prev_entity_info = memory_map[prev_buffer_ptr]
-                    if tmp_buffer_ptr < prev_buffer_ptr + prev_entity_info["size"]:
+                    prev_entities_info = memory_map[prev_buffer_ptr]
+                    prev_entity_size = max(info["size"] for info in prev_entities_info)
+                    if tmp_buffer_ptr < prev_buffer_ptr + prev_entity_size:
                         collision = True
-                        tmp_buffer_ptr = prev_buffer_ptr + prev_entity_info["size"]
+                        tmp_buffer_ptr = prev_buffer_ptr + prev_entity_size
                 if collision:
                     if verbose:
                         print(f"    Collision occurred: Moving entity to 0x{tmp_buffer_ptr:08x}")
                     if tmp_buffer_ptr in memory_map:
                         memory_map[entity_buffer_ptr] = memory_map[tmp_buffer_ptr]
-                        memory_map[tmp_buffer_ptr] = entity_info
+                        memory_map[tmp_buffer_ptr] = entities_info
                         sorted_memory_addresses[sorted_memory_addresses.index(tmp_buffer_ptr)] = entity_buffer_ptr
                     else:
                         memory_map.pop(entity_buffer_ptr)
-                        memory_map[tmp_buffer_ptr] = entity_info
+                        memory_map[tmp_buffer_ptr] = entities_info
                     entity_buffer_ptr = tmp_buffer_ptr
                     sorted_memory_addresses[j] = entity_buffer_ptr
                     
                     if output_path is not None:
-                        entity_offset = entity_info["entity_offset"]
-                        
-                        if entity_info["entity_type"] == 1:
-                            ard_content = ard_content[:entity_offset + 0x55] + struct.pack("<B", stored_type_0_start_index) + ard_content[entity_offset + 0x56:]
-                        else:
-                            ard_content = ard_content[:entity_offset + 0x55] + struct.pack("<B", (entity_buffer_ptr - 0xFE0000) // 0x40000) + ard_content[entity_offset + 0x56:]
+                        for entity_info in entities_info:
+                            entity_offset = entity_info["entity_offset"]
+                            
+                            if entity_info["entity_type"] == 1:
+                                ard_content = ard_content[:entity_offset + 0x55] + struct.pack("<B", stored_type_0_start_index) + ard_content[entity_offset + 0x56:]
+                            else:
+                                ard_content = ard_content[:entity_offset + 0x55] + struct.pack("<B", (entity_buffer_ptr - 0xFE0000) // 0x40000) + ard_content[entity_offset + 0x56:]
                     
                 if verbose:
-                    print(f"    0x{entity_buffer_ptr:08x}: Size: 0x{entity_info['size']:08x}")
-                    for filename in entity_info["files"]:
-                        print(f"      {filename}")
+                    print(f"    0x{entity_buffer_ptr:08x}: Size: 0x{max(info['size'] for info in entities_info):08x}")
+                    for entity_info in entities_info:
+                        for filename in entity_info["files"]:
+                            print(f"      {filename}")
                 
                 prev_buffer_ptr = entity_buffer_ptr
             
